@@ -54,21 +54,65 @@ public enum ProcessRunner {
         return nil
     }
 
-    /// Drains any data currently available in the file handle's underlying pipe buffer without blocking.
-    private static func drainNonBlocking(handle: FileHandle, into data: inout Data) {
-        let fd = handle.fileDescriptor
+    private static func setNonBlocking(fd: Int32) {
         guard fd >= 0 else { return }
         let flags = fcntl(fd, F_GETFL)
-        if flags != -1 {
+        if flags != -1 && (flags & O_NONBLOCK) == 0 {
             _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         }
+    }
+
+    /// Reads all currently available bytes from a non-blocking pipe handle without blocking.
+    /// Returns `true` when EOF or a fatal read error is reached (caller should detach readabilityHandler),
+    /// or `false` when no more bytes are currently buffered (`EAGAIN`/`EWOULDBLOCK`).
+    @discardableResult
+    private static func drainNonBlocking(handle: FileHandle, into data: inout Data) -> Bool {
+        let fd = handle.fileDescriptor
+        guard fd >= 0 else { return true }
+        setNonBlocking(fd: fd)
         var buffer = [UInt8](repeating: 0, count: 65536)
         while true {
             let bytesRead = read(fd, &buffer, buffer.count)
             if bytesRead > 0 {
                 data.append(buffer, count: bytesRead)
+            } else if bytesRead == 0 {
+                return true
             } else {
-                break
+                let err = errno
+                if err == EINTR {
+                    continue
+                }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    return false
+                }
+                return true
+            }
+        }
+    }
+
+    /// Drains and discards all currently available bytes from a non-blocking pipe handle without blocking.
+    /// Returns `true` on EOF or fatal read error, `false` on `EAGAIN`/`EWOULDBLOCK`.
+    @discardableResult
+    private static func discardNonBlocking(handle: FileHandle) -> Bool {
+        let fd = handle.fileDescriptor
+        guard fd >= 0 else { return true }
+        setNonBlocking(fd: fd)
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while true {
+            let bytesRead = read(fd, &buffer, buffer.count)
+            if bytesRead > 0 {
+                continue
+            } else if bytesRead == 0 {
+                return true
+            } else {
+                let err = errno
+                if err == EINTR {
+                    continue
+                }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    return false
+                }
+                return true
             }
         }
     }
@@ -125,43 +169,52 @@ public enum ProcessRunner {
         let stdoutWriteHandle = stdoutPipe.fileHandleForWriting
         let stderrWriteHandle = stderrPipe.fileHandleForWriting
 
-        var stdoutData = Data()
-        var stderrData = Data()
-        let ioQueue = DispatchQueue(label: "com.archaeologist.processrunner.io.\(UUID().uuidString)")
-        let handlerLock = NSLock()
+        final class PipeState: @unchecked Sendable {
+            let lock = NSLock()
+            var isClosed = false
+            var stdoutData = Data()
+            var stderrData = Data()
+        }
+        let state = PipeState()
 
         defer {
             stdoutHandle.readabilityHandler = nil
             stderrHandle.readabilityHandler = nil
-            try? stdoutWriteHandle.close()
-            try? stderrWriteHandle.close()
-            try? stdoutHandle.close()
-            try? stderrHandle.close()
+            state.lock.lock()
+            if !state.isClosed {
+                state.isClosed = true
+                try? stdoutWriteHandle.close()
+                try? stderrWriteHandle.close()
+                try? stdoutHandle.close()
+                try? stderrHandle.close()
+            }
+            state.lock.unlock()
         }
 
+        setNonBlocking(fd: stdoutHandle.fileDescriptor)
+        setNonBlocking(fd: stderrHandle.fileDescriptor)
+
         stdoutHandle.readabilityHandler = { handle in
-            handlerLock.lock()
-            defer { handlerLock.unlock() }
-            let chunk = handle.availableData
-            if chunk.isEmpty {
+            state.lock.lock()
+            defer { state.lock.unlock() }
+            guard !state.isClosed else {
                 handle.readabilityHandler = nil
-            } else {
-                ioQueue.async {
-                    stdoutData.append(chunk)
-                }
+                return
+            }
+            if drainNonBlocking(handle: handle, into: &state.stdoutData) {
+                handle.readabilityHandler = nil
             }
         }
 
         stderrHandle.readabilityHandler = { handle in
-            handlerLock.lock()
-            defer { handlerLock.unlock() }
-            let chunk = handle.availableData
-            if chunk.isEmpty {
+            state.lock.lock()
+            defer { state.lock.unlock() }
+            guard !state.isClosed else {
                 handle.readabilityHandler = nil
-            } else {
-                ioQueue.async {
-                    stderrData.append(chunk)
-                }
+                return
+            }
+            if drainNonBlocking(handle: handle, into: &state.stderrData) {
+                handle.readabilityHandler = nil
             }
         }
 
@@ -199,18 +252,28 @@ public enum ProcessRunner {
         stdoutHandle.readabilityHandler = nil
         stderrHandle.readabilityHandler = nil
 
-        // Ensure any in-flight readabilityHandler block has completed, then drain remaining buffer
-        handlerLock.lock()
-        ioQueue.sync {
-            drainNonBlocking(handle: stdoutHandle, into: &stdoutData)
-            drainNonBlocking(handle: stderrHandle, into: &stderrData)
+        // Ensure any in-flight readabilityHandler block has completed, drain remaining buffer,
+        // and close the handles under the lock so no queued handler can read a closed/non-blocking fd.
+        state.lock.lock()
+        let finalStdout: Data
+        let finalStderr: Data
+        if !state.isClosed {
+            drainNonBlocking(handle: stdoutHandle, into: &state.stdoutData)
+            drainNonBlocking(handle: stderrHandle, into: &state.stderrData)
+            state.isClosed = true
+            try? stdoutWriteHandle.close()
+            try? stderrWriteHandle.close()
+            try? stdoutHandle.close()
+            try? stderrHandle.close()
         }
-        handlerLock.unlock()
+        finalStdout = state.stdoutData
+        finalStderr = state.stderrData
+        state.lock.unlock()
 
         return ProcessResult(
             exitCode: process.terminationStatus,
-            stdoutData: stdoutData,
-            stderrData: stderrData
+            stdoutData: finalStdout,
+            stderrData: finalStderr
         )
     }
 
@@ -260,19 +323,49 @@ public enum ProcessRunner {
         process.standardError = stderrPipe
         process.standardInput = FileHandle.nullDevice
 
+        final class HandleCloseGuard: @unchecked Sendable {
+            let lock = NSLock()
+            var isClosed = false
+        }
+        let stderrGuard = HandleCloseGuard()
         let stderrHandle = stderrPipe.fileHandleForReading
+        setNonBlocking(fd: stderrHandle.fileDescriptor)
         stderrHandle.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
+            stderrGuard.lock.lock()
+            defer { stderrGuard.lock.unlock() }
+            guard !stderrGuard.isClosed else {
+                handle.readabilityHandler = nil
+                return
+            }
+            if discardNonBlocking(handle: handle) {
                 handle.readabilityHandler = nil
             }
         }
         process.terminationHandler = { _ in
             stderrHandle.readabilityHandler = nil
-            try? stderrHandle.close()
+            stderrGuard.lock.lock()
+            if !stderrGuard.isClosed {
+                stderrGuard.isClosed = true
+                try? stderrHandle.close()
+            }
+            stderrGuard.lock.unlock()
         }
 
-        try process.run()
+        do {
+            try process.run()
+        } catch {
+            stderrHandle.readabilityHandler = nil
+            stderrGuard.lock.lock()
+            if !stderrGuard.isClosed {
+                stderrGuard.isClosed = true
+                try? stderrHandle.close()
+            }
+            stderrGuard.lock.unlock()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
+            try? stdoutPipe.fileHandleForReading.close()
+            throw error
+        }
         // Close parent's copy of write handles so EOF is delivered to readers when the child exits
         try? stdoutPipe.fileHandleForWriting.close()
         try? stderrPipe.fileHandleForWriting.close()
