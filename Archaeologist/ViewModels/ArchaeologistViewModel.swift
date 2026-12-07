@@ -72,6 +72,79 @@ public class ArchaeologistViewModel: ObservableObject {
     // Cache of fetched content per commit ID
     private var contentCache: [String: FileRevisionContent] = [:]
 
+    // Timeline drag vertical scroll preservation
+    @Published public var timelineScrollRequest: TimelineScrollRequest?
+    public var codeScrollStateProvider: (() -> CodeScrollSnapshot?)?
+    public private(set) var isDraggingTimeline: Bool = false
+    private var timelineScrollAnchor: TimelineScrollAnchor?
+    private var timelineScrollTargetCache: [String: TimelineScrollTarget] = [:]
+    private var clearTimelineAnchorAfterLoad: Bool = false
+
+    public func beginTimelineDrag() {
+        isDraggingTimeline = true
+        clearTimelineAnchorAfterLoad = false
+        timelineScrollTargetCache.removeAll()
+
+        guard let commit = selectedCommit,
+              let content = currentContent,
+              !content.isImage,
+              !content.isBinary,
+              content.errorMessage == nil,
+              let snapshot = codeScrollStateProvider?() else {
+            timelineScrollAnchor = nil
+            return
+        }
+
+        timelineScrollAnchor = CodeScrollTracker.makeAnchor(
+            commitId: commit.id,
+            content: content,
+            showDeletedLines: showDeletedLines,
+            snapshot: snapshot
+        )
+    }
+
+    public func endTimelineDrag() {
+        isDraggingTimeline = false
+        if isContentLoading {
+            clearTimelineAnchorAfterLoad = true
+        } else {
+            timelineScrollAnchor = nil
+            timelineScrollTargetCache.removeAll()
+        }
+    }
+
+    private func updateTimelineScrollRequest(for content: FileRevisionContent, commitId: String) {
+        guard let anchor = timelineScrollAnchor, (isDraggingTimeline || clearTimelineAnchorAfterLoad) else {
+            timelineScrollRequest = nil
+            return
+        }
+
+        if !content.isImage && !content.isBinary && content.errorMessage == nil {
+            let cacheKey = "\(commitId)_\(showDeletedLines)"
+            let target: TimelineScrollTarget
+            if let cached = timelineScrollTargetCache[cacheKey] {
+                target = cached
+            } else {
+                target = CodeScrollTracker.targetScroll(
+                    from: anchor,
+                    to: content,
+                    targetCommitId: commitId,
+                    showDeletedLines: showDeletedLines
+                )
+                timelineScrollTargetCache[cacheKey] = target
+            }
+            timelineScrollRequest = TimelineScrollRequest(commitId: commitId, target: target)
+        } else {
+            timelineScrollRequest = nil
+        }
+
+        if clearTimelineAnchorAfterLoad {
+            clearTimelineAnchorAfterLoad = false
+            timelineScrollAnchor = nil
+            timelineScrollTargetCache.removeAll()
+        }
+    }
+
     public init() {}
 
     public var selectedCommit: CommitInfo? {
@@ -172,6 +245,11 @@ public class ArchaeologistViewModel: ObservableObject {
         currentContent = nil
         revertStates.removeAll()
         revertErrorMessage = nil
+        isDraggingTimeline = false
+        clearTimelineAnchorAfterLoad = false
+        timelineScrollAnchor = nil
+        timelineScrollTargetCache.removeAll()
+        timelineScrollRequest = nil
 
         let usableKnownContext: RepoContext?
         if let known = knownContext,
@@ -357,6 +435,11 @@ public class ArchaeologistViewModel: ObservableObject {
         loadFilesInCurrentCommit()
         revertStates.removeAll()
         revertErrorMessage = nil
+        if !isDraggingTimeline && !clearTimelineAnchorAfterLoad {
+            timelineScrollAnchor = nil
+            timelineScrollTargetCache.removeAll()
+            timelineScrollRequest = nil
+        }
 
         guard let context = repoContext, let commit = selectedCommit else {
             currentCommitTask?.cancel()
@@ -369,6 +452,7 @@ public class ArchaeologistViewModel: ObservableObject {
 
         if let cached = contentCache[commitId] {
             currentCommitTask?.cancel()
+            updateTimelineScrollRequest(for: cached, commitId: commitId)
             currentContent = cached
             isBinary = cached.isBinary
             isContentLoading = false
@@ -411,6 +495,7 @@ public class ArchaeologistViewModel: ObservableObject {
                     self.contentCache[commitId] = content
                     self.preloadedCount = self.contentCache.count
                     if self.selectedCommit?.id == commitId {
+                        self.updateTimelineScrollRequest(for: content, commitId: commitId)
                         self.currentContent = content
                         self.isBinary = content.isBinary
                         self.isContentLoading = false
@@ -644,6 +729,7 @@ public class ArchaeologistViewModel: ObservableObject {
         }
         preloadedCount = contentCache.count
         if selectedCommit?.id == commitId {
+            updateTimelineScrollRequest(for: content, commitId: commitId)
             currentContent = content
             isContentLoading = false
         }

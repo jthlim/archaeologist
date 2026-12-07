@@ -224,6 +224,10 @@ public struct ContentViewer: View {
                     revertStates: viewModel.revertStates,
                     onRevertBlock: { lineIdx in
                         viewModel.revertBlock(targetIndex: lineIdx)
+                    },
+                    timelineScrollRequest: viewModel.timelineScrollRequest,
+                    onRegisterScrollProvider: { provider in
+                        viewModel.codeScrollStateProvider = provider
                     }
                 )
                 .frame(width: geometry.size.width, height: geometry.size.height)
@@ -398,11 +402,16 @@ struct CodeEditorRepresentable: NSViewRepresentable {
     let onBlameClick: (String) -> Void
     var revertStates: [String: BlockRevertState] = [:]
     var onRevertBlock: ((Int) -> Void)? = nil
+    var timelineScrollRequest: TimelineScrollRequest? = nil
+    var onRegisterScrollProvider: ((@escaping () -> CodeScrollSnapshot?) -> Void)? = nil
 
     func makeNSView(context: Context) -> CodeEditorContainerView {
         let view = CodeEditorContainerView()
         view.wantsLayer = true
         view.layer?.masksToBounds = true
+        onRegisterScrollProvider?({ [weak view] in
+            view?.currentScrollSnapshot()
+        })
         view.update(
             content: content,
             language: language,
@@ -416,12 +425,16 @@ struct CodeEditorRepresentable: NSViewRepresentable {
             blameColumnWidth: blameColumnWidth,
             onBlameClick: onBlameClick,
             revertStates: revertStates,
-            onRevertBlock: onRevertBlock
+            onRevertBlock: onRevertBlock,
+            timelineScrollRequest: timelineScrollRequest
         )
         return view
     }
 
     func updateNSView(_ nsView: CodeEditorContainerView, context: Context) {
+        onRegisterScrollProvider?({ [weak nsView] in
+            nsView?.currentScrollSnapshot()
+        })
         nsView.update(
             content: content,
             language: language,
@@ -435,7 +448,8 @@ struct CodeEditorRepresentable: NSViewRepresentable {
             blameColumnWidth: blameColumnWidth,
             onBlameClick: onBlameClick,
             revertStates: revertStates,
-            onRevertBlock: onRevertBlock
+            onRevertBlock: onRevertBlock,
+            timelineScrollRequest: timelineScrollRequest
         )
     }
 
@@ -501,6 +515,8 @@ final class CodeEditorContainerView: NSView {
 
     private var maxLineChars: Int = 0
     private var lastContentKey: String?
+    private var lastAppliedScrollRequestId: UUID?
+    private var pendingScrollRequest: TimelineScrollRequest?
 
     init() {
         let layoutManager = NSLayoutManager()
@@ -741,10 +757,115 @@ final class CodeEditorContainerView: NSView {
         }
 
         updateTextViewSize()
+        applyScrollRequestIfPossible()
         gutterView.needsDisplay = true
         if !minimapView.isHidden {
             minimapView.needsDisplay = true
         }
+    }
+
+    func currentScrollSnapshot() -> CodeScrollSnapshot? {
+        let lines = textView.lines
+        guard !lines.isEmpty else { return nil }
+
+        let scrollY = max(0, scrollView.contentView.bounds.origin.y)
+        let topInset = textView.textContainerInset.height
+
+        if !wrapLines {
+            if scrollY <= topInset {
+                return CodeScrollSnapshot(topDisplayIndex: 0, subLineOffset: 0)
+            }
+            let relativeY = scrollY - topInset
+            let idx = max(0, min(lines.count - 1, Int(floor(relativeY / 20.0))))
+            let lineTop = topInset + CGFloat(idx) * 20.0
+            let subOffset = max(0, scrollY - lineTop)
+            return CodeScrollSnapshot(topDisplayIndex: idx, subLineOffset: subOffset)
+        }
+
+        guard let layoutManager = textView.layoutManager,
+              !textView.lineRanges.isEmpty else {
+            return CodeScrollSnapshot(topDisplayIndex: 0, subLineOffset: 0)
+        }
+
+        let maxIdx = min(lines.count - 1, textView.lineRanges.count - 1)
+        let firstGlyph = layoutManager.glyphIndexForCharacter(at: textView.lineRanges[0].location)
+        let firstRect = layoutManager.lineFragmentRect(forGlyphAt: firstGlyph, effectiveRange: nil)
+        let firstTop = topInset + firstRect.minY
+        if scrollY <= firstTop {
+            return CodeScrollSnapshot(topDisplayIndex: 0, subLineOffset: 0)
+        }
+
+        var low = 0
+        var high = maxIdx
+        var topIdx = 0
+        while low <= high {
+            let mid = (low + high) / 2
+            let g = layoutManager.glyphIndexForCharacter(at: textView.lineRanges[mid].location)
+            let rect = layoutManager.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
+            let top = topInset + rect.minY
+            if top <= scrollY {
+                topIdx = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+
+        let g = layoutManager.glyphIndexForCharacter(at: textView.lineRanges[topIdx].location)
+        let rect = layoutManager.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
+        let lineTop = topInset + rect.minY
+        let subOffset = max(0, scrollY - lineTop)
+        return CodeScrollSnapshot(topDisplayIndex: topIdx, subLineOffset: subOffset)
+    }
+
+    private func applyScrollRequestIfPossible() {
+        guard let req = pendingScrollRequest else { return }
+        let viewportH = scrollView.contentSize.height
+        guard viewportH > 0 else { return }
+
+        let docH = max(textView.frame.height, viewportH)
+        let maxScrollY = max(0, docH - viewportH)
+        let targetY: CGFloat
+
+        switch req.target {
+        case .bottom:
+            targetY = maxScrollY
+        case .line(let displayIndex, let subLineOffset):
+            let lines = textView.lines
+            if lines.isEmpty {
+                targetY = 0
+            } else {
+                let clampedIdx = max(0, min(lines.count - 1, displayIndex))
+                if clampedIdx == 0 && subLineOffset <= 0 {
+                    targetY = 0
+                } else if !wrapLines {
+                    let lineTop = textView.textContainerInset.height + CGFloat(clampedIdx) * 20.0
+                    targetY = lineTop + max(0, subLineOffset)
+                } else if let layoutManager = textView.layoutManager, clampedIdx < textView.lineRanges.count {
+                    let charRange = textView.lineRanges[clampedIdx]
+                    let g = layoutManager.glyphIndexForCharacter(at: charRange.location)
+                    let rect = layoutManager.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
+                    let lineTop = textView.textContainerInset.height + rect.minY
+                    targetY = lineTop + max(0, subLineOffset)
+                } else {
+                    targetY = 0
+                }
+            }
+        }
+
+        let clampedY = max(0, min(maxScrollY, targetY))
+        let clipView = scrollView.contentView
+        clipView.setBoundsOrigin(NSPoint(x: clipView.bounds.origin.x, y: clampedY))
+        scrollView.reflectScrolledClipView(clipView)
+
+        gutterView.scrollY = clampedY
+        gutterView.needsDisplay = true
+        if !minimapView.isHidden {
+            minimapView.needsDisplay = true
+        }
+
+        lastAppliedScrollRequestId = req.id
+        pendingScrollRequest = nil
     }
 
     func update(
@@ -760,7 +881,8 @@ final class CodeEditorContainerView: NSView {
         blameColumnWidth: CGFloat,
         onBlameClick: @escaping (String) -> Void,
         revertStates: [String: BlockRevertState] = [:],
-        onRevertBlock: ((Int) -> Void)? = nil
+        onRevertBlock: ((Int) -> Void)? = nil,
+        timelineScrollRequest: TimelineScrollRequest? = nil
     ) {
         self.showBlame = showBlame
         self.blameColumnWidth = blameColumnWidth
@@ -799,6 +921,17 @@ final class CodeEditorContainerView: NSView {
                 minimapView.needsDisplay = true
             }
             textView.needsDisplay = true
+        }
+
+        if let req = timelineScrollRequest,
+           req.id != lastAppliedScrollRequestId,
+           req.commitId == selectedCommit?.id {
+            pendingScrollRequest = req
+            if !wrapLines {
+                applyScrollRequestIfPossible()
+            } else {
+                needsLayout = true
+            }
         }
     }
 

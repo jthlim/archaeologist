@@ -6176,4 +6176,308 @@ final class ArchaeologistTests: XCTestCase {
         XCTAssertFalse(vm.isWorkingSetLoading, "isWorkingSetLoading must be false once refresh completes")
         XCTAssertTrue(vm.isCommitButtonEnabled, "Commit button must be enabled again after refresh completes")
     }
+
+    // MARK: - Timeline Drag Vertical Scroll Preservation Tests
+
+    private func makeTestContent(lines: [(String, LineChangeType)], rev: String = "abc1234") -> FileRevisionContent {
+        var lineNum = 0
+        let blameLines: [BlameLine] = lines.enumerated().map { idx, entry in
+            let isRemoved = (entry.1 == .removed)
+            if !isRemoved { lineNum += 1 }
+            return BlameLine(
+                id: "\(rev)_\(idx)",
+                lineNumber: isRemoved ? nil : lineNum,
+                revision: rev,
+                author: "Tester",
+                dateString: "2026-01-01",
+                content: entry.0,
+                isChangedInCurrentCommit: entry.1 != .unchanged,
+                changeType: entry.1
+            )
+        }
+        let rawText = lines.filter { $0.1 != .removed }.map(\.0).joined(separator: "\n")
+        return FileRevisionContent(isImage: false, binaryData: nil, textLines: blameLines, rawText: rawText)
+    }
+
+    func testCodeScrollTrackerKeepsMatchingTopLineAcrossInsertionsAndDeletions() {
+        let source = makeTestContent(lines: [
+            ("line 0", .unchanged),
+            ("line 1", .unchanged),
+            ("line 2", .unchanged),
+            ("line 3", .unchanged),
+            ("line 4", .unchanged),
+        ], rev: "c1")
+
+        let targetWithInsertionsAbove = makeTestContent(lines: [
+            ("header A", .added),
+            ("header B", .added),
+            ("header C", .added),
+            ("line 0", .unchanged),
+            ("line 1", .unchanged),
+            ("line 2", .unchanged),
+            ("line 3", .unchanged),
+            ("line 4", .unchanged),
+        ], rev: "c2")
+
+        let anchor = CodeScrollTracker.makeAnchor(
+            commitId: "c1",
+            content: source,
+            showDeletedLines: false,
+            snapshot: CodeScrollSnapshot(topDisplayIndex: 2, subLineOffset: 6.0)
+        )
+
+        let target = CodeScrollTracker.targetScroll(
+            from: anchor,
+            to: targetWithInsertionsAbove,
+            targetCommitId: "c2",
+            showDeletedLines: false
+        )
+        // "line 2" moved from index 2 to index 5, preserving sub-line offset 6.0
+        XCTAssertEqual(target, .line(displayIndex: 5, subLineOffset: 6.0))
+    }
+
+    func testCodeScrollTrackerFallsBackToFirstExistingLineAfterDeletedTopLine() {
+        let source = makeTestContent(lines: [
+            ("a", .unchanged),
+            ("b", .unchanged),
+            ("c", .unchanged),
+            ("d", .unchanged),
+            ("e", .unchanged),
+        ], rev: "c1")
+
+        // "b" and "c" were removed in c2; "d" is the first line after "b" that still exists (at index 2)
+        let target = makeTestContent(lines: [
+            ("a", .unchanged),
+            ("x", .added),
+            ("d", .unchanged),
+            ("e", .unchanged),
+        ], rev: "c2")
+
+        let anchor = CodeScrollTracker.makeAnchor(
+            commitId: "c1",
+            content: source,
+            showDeletedLines: false,
+            snapshot: CodeScrollSnapshot(topDisplayIndex: 1, subLineOffset: 5.0)
+        )
+
+        let result = CodeScrollTracker.targetScroll(
+            from: anchor,
+            to: target,
+            targetCommitId: "c2",
+            showDeletedLines: false
+        )
+        // Should snap cleanly (subLineOffset 0) to "d" at index 2
+        XCTAssertEqual(result, .line(displayIndex: 2, subLineOffset: 0))
+    }
+
+    func testCodeScrollTrackerFallsBackToBottomWhenNoLaterLineExists() {
+        let source = makeTestContent(lines: [
+            ("a", .unchanged),
+            ("b", .unchanged),
+            ("c", .unchanged),
+            ("d", .unchanged),
+        ], rev: "c1")
+
+        let target = makeTestContent(lines: [
+            ("a", .unchanged),
+            ("b", .unchanged),
+        ], rev: "c2")
+
+        let anchor = CodeScrollTracker.makeAnchor(
+            commitId: "c1",
+            content: source,
+            showDeletedLines: false,
+            snapshot: CodeScrollSnapshot(topDisplayIndex: 2, subLineOffset: 0)
+        )
+
+        let result = CodeScrollTracker.targetScroll(
+            from: anchor,
+            to: target,
+            targetCommitId: "c2",
+            showDeletedLines: false
+        )
+        XCTAssertEqual(result, .bottom)
+    }
+
+    func testCodeScrollTrackerHandlesDuplicateLinesInContext() {
+        let source = makeTestContent(lines: [
+            ("func one() {", .unchanged),
+            ("    let x = 1", .unchanged),
+            ("}", .unchanged),
+            ("", .unchanged),
+            ("func two() {", .unchanged),
+            ("    let x = 1", .unchanged),
+            ("}", .unchanged),
+        ], rev: "c1")
+
+        let target = makeTestContent(lines: [
+            ("func zero() {}", .added),
+            ("func one() {", .unchanged),
+            ("    let x = 1", .unchanged),
+            ("}", .unchanged),
+            ("", .unchanged),
+            ("func two() {", .unchanged),
+            ("    let x = 1", .unchanged),
+            ("}", .unchanged),
+        ], rev: "c2")
+
+        // Anchored on second "    let x = 1" (index 5)
+        let anchor = CodeScrollTracker.makeAnchor(
+            commitId: "c1",
+            content: source,
+            showDeletedLines: false,
+            snapshot: CodeScrollSnapshot(topDisplayIndex: 5, subLineOffset: 0)
+        )
+
+        let result = CodeScrollTracker.targetScroll(
+            from: anchor,
+            to: target,
+            targetCommitId: "c2",
+            showDeletedLines: false
+        )
+        // Must match the second "    let x = 1" at index 6, not the first one at index 2
+        XCTAssertEqual(result, .line(displayIndex: 6, subLineOffset: 0))
+    }
+
+    func testCodeScrollTrackerWithShowDeletedLinesMapsDisplayIndicesAndRemovedAnchor() {
+        // In c2, "old1" was removed right before "bar()"
+        let c2 = makeTestContent(lines: [
+            ("a()", .unchanged),
+            ("old1", .removed),
+            ("bar()", .unchanged),
+        ], rev: "c2")
+
+        // In c1 (older), "old1" still existed
+        let c1 = makeTestContent(lines: [
+            ("a()", .unchanged),
+            ("old1", .unchanged),
+            ("bar()", .unchanged),
+        ], rev: "c1")
+
+        // In c3 (newer), "old1" does not exist; another line was removed before "bar()"
+        let c3 = makeTestContent(lines: [
+            ("a()", .unchanged),
+            ("temp", .removed),
+            ("bar()", .unchanged),
+        ], rev: "c3")
+
+        // 1. Anchored on the removed line "old1" (display index 1 in c2)
+        let removedAnchor = CodeScrollTracker.makeAnchor(
+            commitId: "c2",
+            content: c2,
+            showDeletedLines: true,
+            snapshot: CodeScrollSnapshot(topDisplayIndex: 1, subLineOffset: 0)
+        )
+        // Dragging to c1 should land on "old1" (display index 1)
+        XCTAssertEqual(
+            CodeScrollTracker.targetScroll(from: removedAnchor, to: c1, targetCommitId: "c1", showDeletedLines: true),
+            .line(displayIndex: 1, subLineOffset: 0)
+        )
+        // Dragging to c3 (where "old1" doesn't exist) should land on "bar()" (display index 2, past the removed "temp")
+        XCTAssertEqual(
+            CodeScrollTracker.targetScroll(from: removedAnchor, to: c3, targetCommitId: "c3", showDeletedLines: true),
+            .line(displayIndex: 2, subLineOffset: 0)
+        )
+        // Dragging back to c2 should return to display index 1
+        XCTAssertEqual(
+            CodeScrollTracker.targetScroll(from: removedAnchor, to: c2, targetCommitId: "c2", showDeletedLines: true),
+            .line(displayIndex: 1, subLineOffset: 0)
+        )
+    }
+
+    @MainActor
+    func testCodeEditorContainerViewPreservesTopLineDuringTimelineDrag() {
+        let c1Lines = (0..<60).map { ("line \($0)", LineChangeType.unchanged) }
+        let c1Content = makeTestContent(lines: c1Lines, rev: "c1")
+
+        // c2 inserts 10 lines at the top, shifting line 20 -> index 30
+        let c2Lines = (0..<10).map { ("header \($0)", LineChangeType.added) } + c1Lines
+        let c2Content = makeTestContent(lines: c2Lines, rev: "c2")
+
+        // c3 removes lines 20, 21, 22 -> first surviving line after 20 is "line 23" (at index 20)
+        let c3Lines = c1Lines.enumerated().compactMap { idx, item -> (String, LineChangeType)? in
+            (idx >= 20 && idx <= 22) ? nil : item
+        }
+        let c3Content = makeTestContent(lines: c3Lines, rev: "c3")
+
+        let commit1 = CommitInfo(id: "c1", displayRevision: "c1", fullRevision: "c1", author: "A", authorEmail: "", date: Date(), dateFormatted: "", summary: "c1", fullMessage: "c1")
+        let commit2 = CommitInfo(id: "c2", displayRevision: "c2", fullRevision: "c2", author: "A", authorEmail: "", date: Date(), dateFormatted: "", summary: "c2", fullMessage: "c2")
+        let commit3 = CommitInfo(id: "c3", displayRevision: "c3", fullRevision: "c3", author: "A", authorEmail: "", date: Date(), dateFormatted: "", summary: "c3", fullMessage: "c3")
+
+        let container = CodeEditorContainerView()
+        container.frame = NSRect(x: 0, y: 0, width: 800, height: 200)
+        container.update(
+            content: c1Content,
+            language: .plain,
+            isDark: false,
+            showBlame: false,
+            wrapLines: false,
+            showDeletedLines: false,
+            selectedCommit: commit1,
+            blameColumnWidth: 316,
+            onBlameClick: { _ in }
+        )
+        container.layoutSubtreeIfNeeded()
+
+        // Scroll so that line 20 is at the top (topInset = 4.0, lineHeight = 20.0 -> y = 404.0)
+        let initialY: CGFloat = 4.0 + 20.0 * 20.0
+        container.scrollView.contentView.setBoundsOrigin(NSPoint(x: 0, y: initialY))
+        container.scrollView.reflectScrolledClipView(container.scrollView.contentView)
+
+        guard let snapshot = container.currentScrollSnapshot() else {
+            XCTFail("Expected non-nil scroll snapshot")
+            return
+        }
+        XCTAssertEqual(snapshot.topDisplayIndex, 20)
+        XCTAssertEqual(snapshot.subLineOffset, 0, accuracy: 0.01)
+
+        let anchor = CodeScrollTracker.makeAnchor(
+            commitId: commit1.id,
+            content: c1Content,
+            showDeletedLines: false,
+            snapshot: snapshot
+        )
+
+        // Scrub to c2: "line 20" is now at index 30 -> expected scrollY = 4 + 30 * 20 = 604
+        let req2 = TimelineScrollRequest(
+            commitId: commit2.id,
+            target: CodeScrollTracker.targetScroll(from: anchor, to: c2Content, targetCommitId: commit2.id, showDeletedLines: false)
+        )
+        container.update(
+            content: c2Content,
+            language: .plain,
+            isDark: false,
+            showBlame: false,
+            wrapLines: false,
+            showDeletedLines: false,
+            selectedCommit: commit2,
+            blameColumnWidth: 316,
+            onBlameClick: { _ in },
+            timelineScrollRequest: req2
+        )
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(container.scrollView.contentView.bounds.origin.y, 4.0 + 30.0 * 20.0, accuracy: 0.5)
+        XCTAssertEqual(container.currentScrollSnapshot()?.topDisplayIndex, 30)
+
+        // Scrub to c3: lines 20..22 deleted -> "line 23" is at index 20 -> expected scrollY = 4 + 20 * 20 = 404
+        let req3 = TimelineScrollRequest(
+            commitId: commit3.id,
+            target: CodeScrollTracker.targetScroll(from: anchor, to: c3Content, targetCommitId: commit3.id, showDeletedLines: false)
+        )
+        container.update(
+            content: c3Content,
+            language: .plain,
+            isDark: false,
+            showBlame: false,
+            wrapLines: false,
+            showDeletedLines: false,
+            selectedCommit: commit3,
+            blameColumnWidth: 316,
+            onBlameClick: { _ in },
+            timelineScrollRequest: req3
+        )
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(container.scrollView.contentView.bounds.origin.y, 4.0 + 20.0 * 20.0, accuracy: 0.5)
+        XCTAssertEqual(container.textView.lines[20].content, "line 23")
+    }
 }

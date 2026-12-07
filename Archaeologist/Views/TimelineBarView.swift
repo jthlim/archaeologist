@@ -299,6 +299,7 @@ public struct TimelineBarView: View {
                                     isDraggingSlider = true
                                     dragStartState = viewModel.currentNavigationState
                                     viewModel.shouldRecordHistory = false
+                                    viewModel.beginTimelineDrag()
                                 }
                                 let clampedX = max(0, min(width, value.location.x))
                                 let rawIndex = Int(round((clampedX / width) * CGFloat(totalCommits - 1)))
@@ -310,6 +311,7 @@ public struct TimelineBarView: View {
                             .onEnded { _ in
                                 if isDraggingSlider {
                                     isDraggingSlider = false
+                                    viewModel.endTimelineDrag()
                                     viewModel.shouldRecordHistory = true
                                     if let start = dragStartState,
                                        let current = viewModel.currentNavigationState,
